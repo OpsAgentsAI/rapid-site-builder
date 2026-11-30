@@ -121,8 +121,25 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install agent dependencies
-        run: pip install -r agents/requirements.txt
+      # ── JOB-PRIVATE VENV (card xffeULxX, 2nC0dzRb AC-3) ─────────────────────
+      # The `gcp` pool shares ONE setup-python tool cache per runner, so a bare
+      # `pip install` here wrote into .../_tool/Python/3.12.*/x64/site-packages
+      # and the next job on that runner (any repo) saw these packages as
+      # "Requirement already satisfied" — and we saw theirs. The crew could be
+      # baked against a stale or foreign pin and nothing would say so.
+      # A venv under $RUNNER_TEMP (wiped by the runner at job end) is ours alone;
+      # `--clear` makes it fresh even if a previous job's temp dir survived.
+      # setup-python above only supplies the interpreter; every pip/python call
+      # after this step uses the venv's own binaries by absolute path, never the
+      # tool-cache `pip`/`python` on PATH (pinned by test/pool-pip-venv.test.js).
+      - name: Install agent dependencies into a job-private venv
+        run: |
+          set -euo pipefail
+          python -m venv --clear "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -r agents/requirements.txt
+          echo "venv: $RUNNER_TEMP/venv"
+          echo "venv python: $("$RUNNER_TEMP/venv/bin/python" -c 'import sys; print(sys.executable)')"
+          echo "venv prefix: $("$RUNNER_TEMP/venv/bin/python" -c 'import sys; print(sys.prefix)')"
 
       - name: Deploy crew to Agent Engine
         env:
@@ -141,7 +158,10 @@ jobs:
           ARIZE_MCP_URL="$(gcloud secrets versions access latest --secret=arize-mcp-url --project="$GOOGLE_CLOUD_PROJECT")"
           ARIZE_MCP_API_KEY="$(gcloud secrets versions access latest --secret=arize-mcp-api-key --project="$GOOGLE_CLOUD_PROJECT")"
           export ARIZE_MCP_URL ARIZE_MCP_API_KEY
-          python scripts/deploy_agent_engine.py
+          # The venv's interpreter, by absolute path (card xffeULxX) — never the
+          # shared tool-cache `python` that setup-python put on PATH.
+          echo "deploying with: $RUNNER_TEMP/venv/bin/python"
+          "$RUNNER_TEMP/venv/bin/python" scripts/deploy_agent_engine.py
 
       # ── PROVENANCE (card eKfog19I) ──────────────────────────────────────────
       # The guard above already refuses an off-line ref, so this cannot be the
