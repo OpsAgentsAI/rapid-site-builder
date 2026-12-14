@@ -27,30 +27,89 @@ const { workflowFiles, loadWorkflow, jobsOf, runsOnPool, runSteps } = require('.
 
 const REPO_ROOT = path.join(__dirname, '..');
 
-// Command position: start of a line or after a shell separator / subshell opener.
-const CMD = String.raw`(?:^|[;&|(\x60]|\$\()\s*`;
-const BARE_PIP = new RegExp(`${CMD}(?:pip3?|python3?\\s+-m\\s+pip)\\b`, 'm');
-const BARE_PY = new RegExp(`${CMD}python3?\\b(?!\\s+-m\\s+venv\\b)`, 'm');
-const VENV_MADE = /python3?\s+-m\s+venv\b[^\n]*\$\{?RUNNER_TEMP\}?\//;
-const INSTALLS = /\bpip3?\b[^\n]*\binstall\b|\s-m\s+pip\s+install\b/;
+// FAIL CLOSED (card xffeULxX, bounce 1). The first audit built a row only for a step
+// whose text matched an "install / bare python / bare pip in command position" regex,
+// so every form the regexes missed (`sudo pip`, `env pip`, `bash -c "pip …"`, `uv pip`,
+// `$pythonLocation/bin/pip`, `exec python`, `shell: python`, …) was simply absent and
+// the guard said PASS. Now the rule is the inverse: on a pool job EVERY word whose
+// basename is a Python/pip tool is a violation unless it is an absolute
+// `$RUNNER_TEMP/<dir>/bin/…` path into a venv this job created EARLIER, or the
+// `python -m venv "$RUNNER_TEMP/<dir>"` line that creates it. A word is read wherever
+// it sits (any wrapper, quote, brace group or assignment), not only in command position.
+const TOOL_WORD = /^(?:pip(?:\d+(?:\.\d+)*)?|pipx|python(?:\d+(?:\.\d+)*)?|pypy\d*|uvx?|poetry|pipenv|easy_install|conda)$/;
+const VENV_BIN = /^\$\{?RUNNER_TEMP\}?\/(.+?)\/bin\/(?:pip(?:\d+(?:\.\d+)*)?|python(?:\d+(?:\.\d+)*)?)$/;
+const VENV_TARGET = /^\$\{?RUNNER_TEMP\}?\/([^\s/][^\s]*?)\/?$/;
+const MAKE_VENV = /(?:^|[\s;&|(\x60{])python(?:\d+(?:\.\d+)*)?[ \t]+-m[ \t]+venv\b([^\n;&|)\x60]*)/g;
+const WRAPPERS = new Set(['sudo', 'env', 'exec', 'time', 'nohup', 'xargs', 'command', 'then', 'do', 'else', 'if', 'while', 'until', '!', '{']);
+// Python packaging actions a `uses:` step can hide an install in (a deny list: it can only grow).
+const PY_INSTALL_ACTION = /^\s*(?:- )?uses:\s*['"]?(?:py-actions\/|pre-commit\/action|snok\/install-poetry|astral-sh\/setup-uv|abatilo\/actions-poetry|pdm-project\/setup-pdm|conda-incubator\/)/;
+const PY_SHELL = /^\s*(?:- )?shell:[ \t]*['"]?([^\n]*)/;
 
-const auditJob = (file, job) => {
+// `echo "…"` / `printf '…'` arguments are text, not calls — unless they hold `$(` or a backtick.
+const dropEchoText = (body) => body.replace(
+  /\b(?:echo|printf)\b(?:[ \t]+-\S+)*[ \t]+(?:"(?:[^"\\]|\\.)*"|'[^']*')/g,
+  (m) => (/\$\(|\x60/.test(m) ? m : 'echo'));
+
+// Scan one run body in order; `made` is the set of venv dirs created so far in this JOB.
+const scanBody = (rawBody, made) => {
+  const bad = [];
+  const lines = dropEchoText(rawBody).split('\n').filter((l) => !/^\s*#/.test(l));
+  for (let line of lines) {
+    line = line.replace(MAKE_VENV, (m, args) => {
+      const tgt = args.replace(/["']/g, '').split(/\s+/).map((w) => VENV_TARGET.exec(w)).find(Boolean);
+      if (!tgt) return m; // `python -m venv .venv`: not job-private, falls through as bare python
+      made.add(tgt[1]);
+      return ' :';
+    });
+    let prev = []; // words of the current command, quotes removed
+    for (const seg of line.split(/(;|&&|\|\||\||\(|\)|\x60|\$\()/)) {
+      if (/^(?:;|&&|\|\||\||\(|\)|\x60|\$\()$/.test(seg)) { prev = []; continue; }
+      for (const w of seg.split(/[\s"'=]+/).filter(Boolean)) {
+        const base = w.slice(w.lastIndexOf('/') + 1);
+        const vb = VENV_BIN.exec(w);
+        if (vb) { if (!made.has(vb[1])) bad.push(`${w} (venv not created earlier in this job)`); }
+        else if (TOOL_WORD.test(base)) {
+          const afterVenvPython = prev.length >= 2 && prev[prev.length - 1] === '-m' && VENV_BIN.test(prev[prev.length - 2]);
+          if (!(w === 'pip' && afterVenvPython)) bad.push(w);
+        } else if (/\.py$/.test(w) && prev.every((p) => WRAPPERS.has(p) || /^-/.test(p))) {
+          bad.push(`${w} (a .py run by shebang uses the shared python)`);
+        }
+        prev.push(w);
+      }
+    }
+  }
+  return bad;
+};
+
+const INSTALLS = /\bpip3?\b[^\n]*\binstall\b|\s-m\s+pip\s+install\b|\buv\s+pip\b|\bpipx\b/;
+
+const auditJob = (file, job, workflowText = '') => {
   const steps = runSteps(job);
-  const bodies = steps.map((s) => s.body);
-  const installs = bodies.some((b) => INSTALLS.test(b));
-  const barePip = bodies.filter((b) => BARE_PIP.test(b)).length;
-  const barePy = bodies.filter((b) => BARE_PY.test(b)).length;
-  const venv = bodies.some((b) => VENV_MADE.test(b));
-  return { file, job: job.name, pool: runsOnPool(job), installs, venv, barePip, barePy,
-    ok: !runsOnPool(job) || (barePip === 0 && barePy === 0 && (!installs || venv)) };
+  const made = new Set();
+  const bad = [];
+  for (const s of steps) bad.push(...scanBody(s.body, made));
+  const inRun = (i) => steps.some((s) => i > s.line && i < s.end);
+  job.text.split('\n').forEach((l, i) => {
+    if (inRun(i)) return;
+    const sh = PY_SHELL.exec(l);
+    if (sh && /(?:^|[\s/])(?:python|pypy|pip|uv)/.test(sh[1])) bad.push(`shell: ${sh[1].trim()}`);
+    if (PY_INSTALL_ACTION.test(l)) bad.push(l.trim());
+  });
+  if (/^defaults:[ \t]*\n(?:[ \t]+.*\n|[ \t]*\n)*?[ \t]+shell:[ \t]*['"]?(?:python|pypy|pip|uv)/m.test(workflowText.endsWith('\n') ? workflowText : workflowText + '\n')) {
+    bad.push('defaults: run: shell: python (workflow level)');
+  }
+  const pool = runsOnPool(job);
+  return { file, job: job.name, pool, installs: steps.some((s) => INSTALLS.test(s.body)),
+    venv: made.size > 0, violations: bad, ok: !pool || bad.length === 0 };
 };
 
 const auditRepo = (root) => {
   const rows = [];
   for (const file of workflowFiles(root)) {
-    for (const job of jobsOf(loadWorkflow(root, file))) {
-      const row = auditJob(file, job);
-      if (row.installs || row.barePy || row.barePip) rows.push(row);
+    const code = loadWorkflow(root, file);
+    for (const job of jobsOf(code)) {
+      const row = auditJob(file, job, code);
+      if (row.installs || row.venv || row.violations.length) rows.push(row);
     }
   }
   return rows;
@@ -141,4 +200,82 @@ test('hosted jobs are out of scope; a pip mention in an argument is not a call',
   assert.strictEqual(hosted.ok, true, 'a hosted (fresh-VM) job was held to the pool rule');
   const echo = auditRepo(fixtureRepo({ 'a.yml': job(POOL, step(['echo "run pip later"'])) }));
   assert.deepStrictEqual(echo, [], 'a pip mention inside an echo was read as an install');
+});
+
+// ── Fail-closed: every reviewer-listed input (bounce 1, 2026-12-11) ─────────
+// The first audit only built a row for text its matchers recognised, so anything
+// they missed passed. Each input below sits on a pool job that ALSO has a
+// `python -m venv "$RUNNER_TEMP/v"` line, the case that used to read PASS.
+
+const VENV = 'python -m venv "$RUNNER_TEMP/v"';
+const verdictOf = (cmds, wrap = (s) => s) =>
+  auditRepo(fixtureRepo({ 'a.yml': wrap(job(POOL, step([VENV, ...cmds]))) }));
+
+const LEAKS = [
+  'sudo pip install x',
+  'env pip install x',
+  'PIP_X=1 pip install x',
+  'if pip install x; then :; fi',
+  '{ pip install x; }',
+  'bash -c "pip install x"',
+  'uv pip install --system x',
+  '"$pythonLocation/bin/pip" install x',
+  'exec python run.py',
+  'time python run.py',
+  '/usr/bin/env python run.py',
+  '.venv/bin/pip install x',
+  'PY=python3; "$PY" run.py',
+  'echo "$(pip install x)"',
+  './scripts/run.py',
+  'pipx install x',
+  '"$RUNNER_TEMP/other/bin/pip" install x', // a venv this job never created
+];
+
+for (const cmd of LEAKS) {
+  test(`fail-closed: \`${cmd}\` on a pool job (with a venv line) is flagged`, () => {
+    const rows = verdictOf([cmd]);
+    assert.ok(rows.length >= 1, `"${cmd}" produced no audit row at all`);
+    assert.ok(rows.every((r) => r.ok === false), `"${cmd}" was accepted: ${JSON.stringify(rows)}`);
+  });
+}
+
+test('fail-closed: a venv used BEFORE the line that creates it is flagged', () => {
+  const rows = auditRepo(fixtureRepo({ 'a.yml': job(POOL, step([
+    '"$RUNNER_TEMP/v/bin/python" -m pip install x', VENV]) ) }));
+  assert.ok(rows.length >= 1 && rows.every((r) => r.ok === false), JSON.stringify(rows));
+});
+
+test('fail-closed: `shell: python` (step level) is bare-Python use even with no venv line', () => {
+  const body = job(POOL, '      - name: s\n        shell: python {0}\n        run: |\n          print(1)');
+  const rows = auditRepo(fixtureRepo({ 'a.yml': body }));
+  assert.ok(rows.length >= 1 && rows.every((r) => r.ok === false), `shell: python passed: ${JSON.stringify(rows)}`);
+});
+
+test('fail-closed: `defaults: run: shell: python` (job and workflow level) is read', () => {
+  const stepBody = '      - name: s\n        run: |\n          print(1)';
+  const jobLevel = job(POOL, stepBody).replace('    steps:', '    defaults:\n      run:\n        shell: python {0}\n    steps:');
+  const wfLevel = 'defaults:\n  run:\n    shell: python {0}\n' + job(POOL, stepBody);
+  for (const [label, body] of [['job', jobLevel], ['workflow', wfLevel]]) {
+    const rows = auditRepo(fixtureRepo({ 'a.yml': body }));
+    assert.ok(rows.length >= 1 && rows.every((r) => r.ok === false), `${label}-level shell: python passed: ${JSON.stringify(rows)}`);
+  }
+});
+
+test('fail-closed: a `uses:` step of a known Python installer on the pool is flagged', () => {
+  const body = job(POOL, '      - uses: py-actions/py-dependency-install@v4\n        with:\n          path: req.txt');
+  const rows = auditRepo(fixtureRepo({ 'a.yml': body }));
+  assert.ok(rows.length >= 1 && rows.every((r) => r.ok === false), JSON.stringify(rows));
+});
+
+test('controls: the compliant venv forms, and non-calls, stay green', () => {
+  for (const cmds of [
+    ['"$RUNNER_TEMP/v/bin/python" -m pip install -r req.txt', '"${RUNNER_TEMP}/v/bin/python" run.py'],
+    ['"$RUNNER_TEMP/v/bin/pip" install x'],
+    ['echo "venv python: $("$RUNNER_TEMP/v/bin/python" -c \'import sys; print(sys.prefix)\')"'],
+    ['# pip install x is the old way', 'echo "run pip later"'],
+  ]) {
+    const rows = verdictOf(cmds);
+    assert.ok(rows.length >= 1, `control produced no row: ${cmds}`);
+    assert.ok(rows.every((r) => r.ok === true), `control rejected ${JSON.stringify(cmds)}: ${JSON.stringify(rows)}`);
+  }
 });
